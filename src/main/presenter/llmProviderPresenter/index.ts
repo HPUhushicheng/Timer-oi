@@ -100,7 +100,9 @@ export class LLMProviderPresenter implements ILlmProviderPresenter {
 
   setProviders(providers: LLM_PROVIDER[]): void {
     // 如果有正在生成的流，先停止它们
-    this.stopAllStreams()
+    void this.stopAllStreams().catch((error) => {
+      console.error('Failed to stop streams while resetting providers:', error)
+    })
 
     this.providers.clear()
     providers.forEach((provider) => {
@@ -249,48 +251,35 @@ export class LLMProviderPresenter implements ILlmProviderPresenter {
     messages: ChatMessage[],
     modelId: string,
     eventId: string,
-    temperature?: number
+    temperature?: number,
+    maxTokens?: number
   ): Promise<void> {
-    if (!this.canStartNewStream()) {
-      throw new Error('Too many concurrent streams')
-    }
+    await this.handleStreamOperation(
+      async () => {
+        const stream = this.activeStreams.get(eventId)
+        if (!stream) return
 
-    const provider = this.getProviderInstance(providerId)
-    const abortController = new AbortController()
+        const completionStream = stream.provider.streamCompletions(
+          messages,
+          modelId,
+          temperature,
+          maxTokens
+        )
 
-    this.activeStreams.set(eventId, {
-      isGenerating: true,
-      providerId,
-      modelId,
-      abortController,
-      provider
-    })
-
-    try {
-      const stream = provider.streamCompletions(messages, modelId, temperature)
-
-      for await (const chunk of stream) {
-        if (abortController.signal.aborted) {
-          break
+        for await (const chunk of completionStream) {
+          if (stream.abortController.signal.aborted) {
+            break
+          }
+          eventBus.emit(STREAM_EVENTS.RESPONSE, {
+            eventId,
+            ...chunk
+          })
         }
-        eventBus.emit(STREAM_EVENTS.RESPONSE, {
-          eventId,
-          ...chunk
-        })
-      }
-
-      if (!abortController.signal.aborted) {
-        eventBus.emit(STREAM_EVENTS.END, { eventId })
-      }
-    } catch (error) {
-      console.error('Stream error:', error)
-      eventBus.emit(STREAM_EVENTS.ERROR, {
-        eventId,
-        error: error instanceof Error ? error.message : String(error)
-      })
-    } finally {
-      this.activeStreams.delete(eventId)
-    }
+      },
+      eventId,
+      providerId,
+      modelId
+    )
   }
 
   async startStreamSummary(
