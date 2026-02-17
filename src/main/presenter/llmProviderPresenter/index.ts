@@ -59,29 +59,7 @@ export class LLMProviderPresenter implements ILlmProviderPresenter {
       this.providers.set(provider.id, provider)
       if (provider.enable) {
         try {
-          let instance: BaseLLMProvider
-          if (provider.apiType === 'openai') {
-            instance = new OpenAIProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'deepseek') {
-            instance = new DeepseekProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'siliconcloud') {
-            instance = new SiliconcloudProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'openai-compatible') {
-            instance = new OpenAICompatibleProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'ppio') {
-            instance = new PPIOProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'gemini') {
-            instance = new GeminiProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'github') {
-            instance = new GithubProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'ollama') {
-            instance = new OllamaProvider(provider, this.configPresenter)
-          } else if (provider.apiType === 'anthropic') {
-            instance = new AnthropicProvider(provider, this.configPresenter)
-          } else {
-            console.warn(`Unknown provider type: ${provider.apiType}`)
-            continue
-          }
+          const instance = this.createProviderInstance(provider)
           this.providerInstances.set(provider.id, instance)
         } catch (error) {
           console.error(`Failed to initialize provider ${provider.id}:`, error)
@@ -122,7 +100,9 @@ export class LLMProviderPresenter implements ILlmProviderPresenter {
 
   setProviders(providers: LLM_PROVIDER[]): void {
     // 如果有正在生成的流，先停止它们
-    this.stopAllStreams()
+    void this.stopAllStreams().catch((error) => {
+      console.error('Failed to stop streams while resetting providers:', error)
+    })
 
     this.providers.clear()
     providers.forEach((provider) => {
@@ -146,39 +126,39 @@ export class LLMProviderPresenter implements ILlmProviderPresenter {
     let instance = this.providerInstances.get(providerId)
     if (!instance) {
       const provider = this.getProviderById(providerId)
-      switch (provider.id) {
-        case 'openai':
-          instance = new OpenAIProvider(provider, this.configPresenter)
-          break
-        case 'deepseek':
-          instance = new DeepseekProvider(provider, this.configPresenter)
-          break
-        case 'silicon':
-          instance = new SiliconcloudProvider(provider, this.configPresenter)
-          break
-        case 'ppio':
-          instance = new PPIOProvider(provider, this.configPresenter)
-          break
-        case 'gemini':
-          instance = new GeminiProvider(provider, this.configPresenter)
-          break
-        case 'github':
-          instance = new GithubProvider(provider, this.configPresenter)
-          break
-        // 添加其他provider的实例化逻辑
-        case 'ollama':
-          instance = new OllamaProvider(provider, this.configPresenter)
-          break
-        case 'anthropic':
-          instance = new AnthropicProvider(provider, this.configPresenter)
-          break
-        default:
-          instance = new OpenAICompatibleProvider(provider, this.configPresenter)
-          break
-      }
+      instance = this.createProviderInstance(provider)
       this.providerInstances.set(providerId, instance)
     }
     return instance
+  }
+
+  private createProviderInstance(provider: LLM_PROVIDER): BaseLLMProvider {
+    switch (provider.id) {
+      case 'ppio':
+        return new PPIOProvider(provider, this.configPresenter)
+      case 'github':
+        return new GithubProvider(provider, this.configPresenter)
+    }
+
+    switch (provider.apiType) {
+      case 'openai':
+        return new OpenAIProvider(provider, this.configPresenter)
+      case 'deepseek':
+        return new DeepseekProvider(provider, this.configPresenter)
+      case 'silicon':
+      case 'siliconcloud':
+        return new SiliconcloudProvider(provider, this.configPresenter)
+      case 'gemini':
+        return new GeminiProvider(provider, this.configPresenter)
+      case 'ollama':
+        return new OllamaProvider(provider, this.configPresenter)
+      case 'anthropic':
+        return new AnthropicProvider(provider, this.configPresenter)
+      case 'openai-compatible':
+        return new OpenAICompatibleProvider(provider, this.configPresenter)
+      default:
+        return new OpenAICompatibleProvider(provider, this.configPresenter)
+    }
   }
 
   async getModelList(providerId: string): Promise<MODEL_META[]> {
@@ -271,48 +251,35 @@ export class LLMProviderPresenter implements ILlmProviderPresenter {
     messages: ChatMessage[],
     modelId: string,
     eventId: string,
-    temperature?: number
+    temperature?: number,
+    maxTokens?: number
   ): Promise<void> {
-    if (!this.canStartNewStream()) {
-      throw new Error('Too many concurrent streams')
-    }
+    await this.handleStreamOperation(
+      async () => {
+        const stream = this.activeStreams.get(eventId)
+        if (!stream) return
 
-    const provider = this.getProviderInstance(providerId)
-    const abortController = new AbortController()
+        const completionStream = stream.provider.streamCompletions(
+          messages,
+          modelId,
+          temperature,
+          maxTokens
+        )
 
-    this.activeStreams.set(eventId, {
-      isGenerating: true,
-      providerId,
-      modelId,
-      abortController,
-      provider
-    })
-
-    try {
-      const stream = provider.streamCompletions(messages, modelId, temperature)
-
-      for await (const chunk of stream) {
-        if (abortController.signal.aborted) {
-          break
+        for await (const chunk of completionStream) {
+          if (stream.abortController.signal.aborted) {
+            break
+          }
+          eventBus.emit(STREAM_EVENTS.RESPONSE, {
+            eventId,
+            ...chunk
+          })
         }
-        eventBus.emit(STREAM_EVENTS.RESPONSE, {
-          eventId,
-          ...chunk
-        })
-      }
-
-      if (!abortController.signal.aborted) {
-        eventBus.emit(STREAM_EVENTS.END, { eventId })
-      }
-    } catch (error) {
-      console.error('Stream error:', error)
-      eventBus.emit(STREAM_EVENTS.ERROR, {
-        eventId,
-        error: error instanceof Error ? error.message : String(error)
-      })
-    } finally {
-      this.activeStreams.delete(eventId)
-    }
+      },
+      eventId,
+      providerId,
+      modelId
+    )
   }
 
   async startStreamSummary(
